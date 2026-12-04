@@ -1,0 +1,335 @@
+# Derived from iosxqpa/SideStore heartbeat patch 0001 (2026-11-27).
+# https://github.com/iosxqpa/SideStore/blob/heartbeat/patches/minimuxer/0001-idevice-keep-a-lockdown-heartbeat-session-on-iOS-16-.patch
+# Extended for active leases, readiness gating and shared heartbeat.
+diff --git a/DeviceGateway/idevice/IdeviceGateway.swift b/DeviceGateway/idevice/IdeviceGateway.swift
+--- a/DeviceGateway/idevice/IdeviceGateway.swift
++++ b/DeviceGateway/idevice/IdeviceGateway.swift
+@@ -36,7 +36,8 @@
+ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @unchecked Sendable {
+     public static let shared = IdeviceGateway()
+     public let requiresUsbmuxd: Bool = false
+-    var lastError: Error? = nil
++    var lastError: Error? = nil
++    private let lockdownHeartbeat = LockdownHeartbeatLease()
+ 
+     private func getRustPlistString(_ node: plist_t) -> String? {
+         var valPtr: UnsafeMutablePointer<Int8>? = nil
+@@ -108,7 +109,8 @@
+     }
+ 
+     public override func invalidateConnection() {
+-        debugLog("[IdeviceGateway] invalidateConnection() called - clearing stale adapter and handshake")
++        debugLog("[IdeviceGateway] invalidateConnection() called - clearing stale adapter and handshake")
++        lockdownHeartbeat.invalidate()
+         if let handshake = handshake {
+             rsd_handshake_free(handshake)
+             self.handshake = nil
+@@ -550,19 +552,20 @@
+     private func performWithTcpService<T>(
+         connect: @escaping (OpaquePointer?, UnsafeMutablePointer<OpaquePointer?>?) -> UnsafeMutablePointer<IdeviceFfiError>?,
+         cleanup: @escaping (OpaquePointer?) -> Void,
+-        serviceName: String,
+-        action: (OpaquePointer) throws -> T
+-    ) throws -> T {
+-        verboseLog("[IdeviceGateway] performWithTcpService(\(serviceName)) started")
++        serviceName: String,
++        heartbeatEndpoint: (ip: String, pairingData: Data)? = nil,
++        action: (OpaquePointer) throws -> T
++    ) throws -> T {
++        verboseLog("[IdeviceGateway] performWithTcpService(\(serviceName)) started")
+         
+-        guard let deviceEndpointIp = deviceEndpointIp else {
++        guard let deviceEndpointIp = heartbeatEndpoint?.ip ?? deviceEndpointIp else {
+             debugLog("[IdeviceGateway] performWithTcpService(\(serviceName)) failed because deviceEndpointIp is nil")
+             throw IdeviceGatewayError(.deviceEndpointIpNotAvailable)
+         }
+         
+ 
+ 
+-        guard let pairingFileData = self.pairingFileData else {
++        guard let pairingFileData = heartbeatEndpoint?.pairingData ?? self.pairingFileData else {
+             debugLog("[IdeviceGateway] error: pairingFileData is nil")
+             throw IdeviceGatewayError(.connectionFailed, reason: "pairingFileData is nil")
+         }
+@@ -631,12 +634,77 @@
+         debugLog("[IdeviceGateway] performWithEitherService(\(serviceName)) started, mode = .\(pairingFileType)")
+         if pairingFileType == .rppairing {
+             return try performWithService(connect: connectRP, cleanup: cleanup, serviceName: serviceName, action: action)
+-        } else {
+-            return try performWithTcpService(connect: connectLockdown, cleanup: cleanup, serviceName: serviceName, action: action)
+-        }
+-    }
+-
+-    private func syncFetchUDID() throws -> String {
++        } else {
++            if pairingFileType == .lockdown && serviceName != "heartbeat" {
++                return try withLockdownHeartbeat { _ in
++                    try performWithTcpService(connect: connectLockdown, cleanup: cleanup, serviceName: serviceName, action: action)
++                }
++            }
++            return try performWithTcpService(connect: connectLockdown, cleanup: cleanup, serviceName: serviceName, action: action)
++        }
++    }
++
++    // Shared on-demand session for Lockdown services and explicit heartbeat/JIT.
++    // RSD remains unchanged.
++    private func withLockdownHeartbeat<T>(waitForNext: Bool = false, timeout: TimeInterval = 20,
++                                          _ action: (UInt64) throws -> T) throws -> T {
++        let interval: UInt64
++        do {
++            interval = try lockdownHeartbeat.acquire(waitForNext: waitForNext, timeout: timeout) {
++                try self.verifyInitialized()
++                guard self.pairingFileType == .lockdown,
++                      let ip = self.deviceEndpointIp,
++                      let data = self.pairingFileData else {
++                    throw IdeviceGatewayError(.connectionFailed, reason: "Lockdown endpoint or pairing data unavailable")
++                }
++                return { [self] lease in
++                    runLockdownHeartbeat(lease, ip: ip, pairingData: data)
++                }
++            }
++        } catch {
++            throw IdeviceGatewayError(.serviceError, reason: "Lockdown heartbeat unavailable: \(error.localizedDescription)")
++        }
++        defer { lockdownHeartbeat.release() }
++        return try action(interval)
++    }
++
++    private func runLockdownHeartbeat(_ lease: LockdownHeartbeatLease, ip: String, pairingData: Data) {
++        guard lease.shouldContinue() else { return }
++        do {
++            try performWithTcpService(connect: heartbeat_connect, cleanup: heartbeat_client_free,
++                                      serviceName: "heartbeat", heartbeatEndpoint: (ip, pairingData)) { client in
++                defer { lease.beginClosing() }
++                var timeout: UInt64 = 15
++                while lease.shouldContinue() {
++                    var requested: UInt64 = 0
++                    if let error = heartbeat_get_marco(client, timeout, &requested) {
++                        let message = getErrorMessage(from: error)
++                        safeFreeError(error)
++                        lease.beginClosing(reason: "Heartbeat Marco failed: \(message)")
++                        debugLog("[IdeviceGateway] Lockdown heartbeat Marco failed: \(message)")
++                        return
++                    }
++                    guard lease.shouldContinue() else { return }
++                    if let error = heartbeat_send_polo(client) {
++                        let message = getErrorMessage(from: error)
++                        safeFreeError(error)
++                        lease.beginClosing(reason: "Heartbeat Polo failed: \(message)")
++                        debugLog("[IdeviceGateway] Lockdown heartbeat Polo failed: \(message)")
++                        return
++                    }
++                    timeout = min(requested, 55) + 5
++                    guard lease.didBeat(interval: requested) else { return }
++                    verboseLog("[IdeviceGateway] Lockdown heartbeat acknowledged, interval: \(requested)")
++                }
++            }
++        } catch {
++            lease.beginClosing(reason: "Heartbeat connection failed: \(error.localizedDescription)")
++            debugLog("[IdeviceGateway] Lockdown heartbeat connection failed: \(error)")
++        }
++        verboseLog("[IdeviceGateway] Lockdown heartbeat stopped")
++    }
++
++    private func syncFetchUDID() throws -> String {
+         debugLog("[IdeviceGateway] fetchUDID() started, mode = .\(pairingFileType)")
+         try verifyInitialized()
+ 
+@@ -1343,9 +1411,14 @@
+     }
+ 
+     private func syncPerformHeartbeat(interval: UInt64, newInterval: UnsafeMutablePointer<UInt64>) throws {
+-       debugLog("[IdeviceGateway] performHeartbeat() called, interval: \(interval)")
+-       try verifyInitialized()
+-       try performWithEitherService(
++       debugLog("[IdeviceGateway] performHeartbeat() called, interval: \(interval)")
++       try verifyInitialized()
++       if pairingFileType == .lockdown {
++           // Wait for a fresh beat, preserving the original blocking cadence.
++           newInterval.pointee = try withLockdownHeartbeat(waitForNext: true, timeout: TimeInterval(max(20, min(interval, 60) + 5))) { $0 }
++           return
++       }
++       try performWithEitherService(
+            connectRP: heartbeat_connect_rsd,
+            connectLockdown: heartbeat_connect,
+            cleanup: heartbeat_client_free,
+@@ -1380,8 +1453,14 @@
+             return
+         }
+ 
+-        try mountPersonalizedDdiIdevice(image: image, trustcache: trustcache, manifest: manifest)
+-    }
++        if pairingFileType == .lockdown {
++            try withLockdownHeartbeat { _ in
++                try mountPersonalizedDdiIdevice(image: image, trustcache: trustcache, manifest: manifest)
++            }
++        } else {
++            try mountPersonalizedDdiIdevice(image: image, trustcache: trustcache, manifest: manifest)
++        }
++    }
+ 
+     private func mountPersonalizedDdiRsd(image: Data, trustcache: Data, manifest: Data) throws {
+         var chipID: UInt64 = 0
+diff --git a/DeviceGateway/idevice/LockdownHeartbeatLease.swift b/DeviceGateway/idevice/LockdownHeartbeatLease.swift
+new file mode 100644
+--- /dev/null
++++ b/DeviceGateway/idevice/LockdownHeartbeatLease.swift
+@@ -0,0 +1,158 @@
++// Derived from iosxqpa's on-demand Lockdown heartbeat patch (2026-11-27).
++import Foundation
++
++// One worker and one transport, held until all active service calls return.
++final class LockdownHeartbeatLease: @unchecked Sendable {
++    typealias Worker = @Sendable (LockdownHeartbeatLease) -> Void
++
++    struct Failure: LocalizedError {
++        let reason: String
++        var errorDescription: String? { reason }
++    }
++
++    private let condition = NSCondition()
++    private let idleGrace: TimeInterval
++    // All mutable state is protected by condition.
++    private var running = false
++    private var closing = false
++    private var ready = false
++    private var users = 0
++    private var generation: UInt64 = 0
++    private var workerID: UInt64 = 0
++    private var sequence: UInt64 = 0
++    private var interval: UInt64 = 0
++    private var idleUntil: TimeInterval = 0
++    private var failure: String?
++
++    init(idleGrace: TimeInterval = 60) {
++        self.idleGrace = idleGrace
++    }
++
++    // Snapshot endpoint and pairing data on the caller, before starting FFI.
++    func acquire(waitForNext: Bool = false, timeout: TimeInterval = 20,
++                 makeWorker: () throws -> Worker) throws -> UInt64 {
++        let deadline = Date().addingTimeInterval(timeout)
++        condition.lock()
++        defer { condition.unlock() }
++        let epoch = generation
++
++        // A replacement cannot start until the previous transport was freed.
++        while running && closing && generation == epoch {
++            if !condition.wait(until: deadline) { break }
++        }
++        guard generation == epoch else { throw Failure(reason: "Heartbeat invalidated") }
++        guard !closing else { throw Failure(reason: "Previous heartbeat is still closing") }
++        let initialSequence = sequence
++
++        if !running {
++            let worker = try makeWorker()
++            running = true
++            ready = false
++            failure = nil
++            workerID &+= 1
++            let thread = Thread { [self] in
++                defer { finish() }
++                worker(self)
++            }
++            thread.name = "minimuxer.lockdown-heartbeat"
++            thread.stackSize = 4 * 1024 * 1024
++            thread.start()
++        }
++
++        let expectedWorker = workerID
++        users += 1
++        var acquired = false
++        defer {
++            if !acquired {
++                releaseLocked()
++                if users == 0 && running && !ready {
++                    closing = true
++                    condition.broadcast()
++                }
++            }
++        }
++        while running && !closing && generation == epoch && workerID == expectedWorker &&
++                (!ready || (waitForNext && sequence == initialSequence)) {
++            if !condition.wait(until: deadline) { break }
++        }
++        guard generation == epoch else { throw Failure(reason: "Heartbeat invalidated") }
++        guard workerID == expectedWorker else { throw Failure(reason: "Heartbeat session ended") }
++        guard running && !closing && ready &&
++                (!waitForNext || sequence != initialSequence) else {
++            throw Failure(reason: failure ?? "Heartbeat did not become ready before timeout")
++        }
++        acquired = true
++        return interval
++    }
++
++    func release() {
++        condition.lock()
++        defer { condition.unlock() }
++        releaseLocked()
++    }
++
++    private func releaseLocked() {
++        precondition(users > 0, "Unbalanced heartbeat lease")
++        users -= 1
++        if users == 0 {
++            idleUntil = ProcessInfo.processInfo.systemUptime + idleGrace
++        }
++        condition.broadcast()
++    }
++
++    func invalidate() {
++        condition.lock()
++        defer { condition.unlock() }
++        generation &+= 1
++        if running {
++            closing = true
++            ready = false
++            failure = "Heartbeat invalidated"
++        }
++        condition.broadcast()
++    }
++
++    // Called only by the worker, before/after blocking receives.
++    func shouldContinue() -> Bool {
++        condition.lock()
++        defer { condition.unlock() }
++        guard running && !closing else { return false }
++        if users == 0 && ProcessInfo.processInfo.systemUptime >= idleUntil {
++            closing = true
++            ready = false
++            condition.broadcast()
++            return false
++        }
++        return true
++    }
++
++    func didBeat(interval: UInt64) -> Bool {
++        condition.lock()
++        defer { condition.unlock() }
++        guard running && !closing else { return false }
++        self.interval = interval
++        sequence &+= 1
++        ready = true
++        condition.broadcast()
++        return true
++    }
++
++    // Mark unavailable before freeing the transport.
++    func beginClosing(reason: String? = nil) {
++        condition.lock()
++        defer { condition.unlock() }
++        closing = true
++        ready = false
++        if let reason = reason { failure = reason }
++        condition.broadcast()
++    }
++
++    private func finish() {
++        condition.lock()
++        defer { condition.unlock() }
++        running = false
++        closing = false
++        ready = false
++        condition.broadcast()
++    }
++}

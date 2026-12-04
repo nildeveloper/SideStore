@@ -1,0 +1,118 @@
+name: Heartbeat IPA
+
+on:
+  push:
+    branches: [heartbeat]
+  workflow_dispatch:
+
+concurrency:
+  group: heartbeat-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.repository == 'nildeveloper/SideStore' && github.ref == 'refs/heads/heartbeat'
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify toolchain and dependencies
+        shell: bash
+        run: |
+          xcodebuild -version
+          brew install ldid xcbeautify
+
+      - name: Apply and validate Lockdown heartbeat patch
+        shell: bash
+        run: |
+          patch="$GITHUB_WORKSPACE/patches/heartbeat.patch"
+          git -C Dependencies/minimuxer apply --check "$patch"
+          git -C Dependencies/minimuxer apply "$patch"
+          git -C Dependencies/minimuxer diff --check
+          git -C Dependencies/minimuxer apply --reverse --check "$patch"
+          mkdir -p build/heartbeat
+          swiftc -swift-version 5 Dependencies/minimuxer/DeviceGateway/idevice/LockdownHeartbeatLease.swift \
+            tests/heartbeat/main.swift -o build/heartbeat/lease-tests
+          build/heartbeat/lease-tests
+
+      - name: Set upstream-style build version
+        shell: bash
+        run: |
+          version=$(python3 scripts/ci/workflow.py get-marketing-version)
+          short=$(python3 scripts/ci/workflow.py commit-id)
+          version=$(python3 scripts/ci/workflow.py compute-normalized "$version" "$GITHUB_RUN_NUMBER" "$short")
+          python3 scripts/ci/workflow.py set-marketing-version "$version"
+          echo "HEARTBEAT_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build official full IPA
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          NSUnbufferedIO=YES make -B build 2>&1 | tee build/logs/build.log | xcbeautify --renderer github-actions
+          make fakesign 2>&1 | tee -a build/logs/build.log
+          make ipa 2>&1 | tee -a build/logs/build.log
+
+      - name: Validate IPA and record provenance
+        shell: bash
+        run: |
+          unzip -tq SideStore.ipa
+          unzip -Z1 SideStore.ipa > build/heartbeat/ipa-files.txt
+          grep -Fxq Payload/SideStore.app/SideStore build/heartbeat/ipa-files.txt
+          grep -Fxq Payload/SideStore.app/PlugIns/AltWidgetExtension.appex/AltWidgetExtension build/heartbeat/ipa-files.txt
+          grep -Fxq Payload/SideStore.app/SideBackup.ipa build/heartbeat/ipa-files.txt
+          mkdir -p dist
+          cp SideStore.ipa dist/SideStore-heartbeat.ipa
+          {
+            echo "version=$HEARTBEAT_VERSION"
+            echo "source_sha=$GITHUB_SHA"
+            echo "minimuxer_sha=$(git -C Dependencies/minimuxer rev-parse HEAD)"
+            echo "patch_sha256=$(shasum -a 256 patches/heartbeat.patch | cut -d ' ' -f1)"
+            echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            xcodebuild -version
+          } > dist/build-info.txt
+          (cd dist && shasum -a 256 SideStore-heartbeat.ipa > SHA256SUMS.txt)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-heartbeat
+          path: dist/
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: heartbeat-build-logs
+          path: build/logs/
+          if-no-files-found: ignore
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: SideStore-heartbeat
+          path: dist
+      - name: Publish test prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          tag="heartbeat-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh release create "$tag" dist/SideStore-heartbeat.ipa dist/SHA256SUMS.txt dist/build-info.txt \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "SideStore Heartbeat ${GITHUB_SHA:0:12}" --notes-file dist/build-info.txt
