@@ -32,6 +32,12 @@ The gateway reports readiness failures explicitly, but SideStore may still
 wrap them as InvalidVPN. Background suspension, compatibility and battery
 impact remain device-validation items.
 
+## External profile expiry sync
+
+My Apps pull-to-refresh also reads installed profiles through the existing Misagent API when the device is reachable and idle. It only advances stored dates for matching cached signing identities, including extensions; missing or ambiguous evidence leaves dates unchanged. This does not renew profiles, install apps or prove that iOS accepts a particular signature. The self-app may need a new pull after relaunch because upstream reconciles it from its embedded profile.
+
+Synced upstream SideStore `613382511840fe3a8bcbb604eeb16edee492ce8e` and Minimuxer `f7799c48a95a09ec4c94a8df58b0a55e0d8bb2bb`; original heartbeat patch attribution above is unchanged.
+
 ## Build
 
 Enable Actions in the fork if necessary. Push to `heartbeat` to build on

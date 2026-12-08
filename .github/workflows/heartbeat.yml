@@ -45,6 +45,11 @@ jobs:
             tests/heartbeat/main.swift -o build/heartbeat/lease-tests
           build/heartbeat/lease-tests
 
+      - name: Validate profile expiry reconciliation
+        run: |
+          swiftc -swift-version 5 SideStore/Core/Profiles/InstalledProfileExpiryMatcher.swift tests/profile-expiry/main.swift -o build/heartbeat/profile-expiry-tests
+          build/heartbeat/profile-expiry-tests
+
       - name: Set upstream-style build version
         shell: bash
         run: |

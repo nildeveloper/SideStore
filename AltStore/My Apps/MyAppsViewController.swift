@@ -1823,6 +1823,7 @@ private extension MyAppsViewController
         self.isCheckingForUpdates = true
         
         Task.detached {
+            async let expirySync: Void = InstalledProfileExpirySync.synchronizeIfAvailable()
             do
             {
                 // async-let so the for-loop below runs first, ensuring we catch didFetchSourceNotification.
@@ -1888,6 +1889,7 @@ private extension MyAppsViewController
                 }
             }
             
+            await expirySync
             await MainActor.run {
                 self.isCheckingForUpdates = false
                 
