@@ -20,9 +20,11 @@ func profile(created: TimeInterval = -200, expires: TimeInterval = 200,
 
 let reference = profile()
 let renewed = profile(created: -100, expires: 300)
-func select(_ candidates: [InstalledProfileExpiryRecord]) -> UUID? {
-    InstalledProfileExpiryMatcher.select(from: candidates, reference: reference, bundleID: bundle,
-                                         teamID: team, signingSerial: "0x1a", deviceID: device.lowercased(),
+func select(_ candidates: [InstalledProfileExpiryRecord], signingData: Data = signer.data,
+            reference referenceProfile: InstalledProfileExpiryRecord = reference) -> UUID? {
+    InstalledProfileExpiryMatcher.select(from: candidates, reference: referenceProfile, bundleID: bundle,
+                                         teamID: team, signingSerial: "0x1a", signingData: signingData,
+                                         deviceID: device.lowercased(),
                                          now: now)?.uuid
 }
 
@@ -36,4 +38,8 @@ precondition(select([profile(created: -300, expires: 400)]) == nil, "Older profi
 precondition(select([profile(expires: -1)]) == nil, "Expired profile")
 precondition(select([profile(created: 1, expires: 400)]) == nil, "Future profile")
 precondition(select([renewed, profile(created: -100, expires: 400)]) == nil, "Ambiguous newest profile")
-print("Profile expiry matcher: 10 checks passed")
+precondition(select([renewed], signingData: otherSigner.data) == nil, "Actual signer differs despite the same serial")
+precondition(select([renewed], signingData: Data()) == nil, "Missing actual signing certificate")
+precondition(select([renewed], reference: profile(created: -1_000, expires: -500)) == renewed.uuid,
+             "An expired cached profile can identify a valid external renewal")
+print("Profile expiry matcher: 13 checks passed")

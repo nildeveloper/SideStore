@@ -34,10 +34,14 @@ enum InstalledProfileExpirySync {
                 // Do not overwrite changes from an install or refresh running concurrently.
                 context.automaticallyMergesChangesFromParent = false
                 context.mergePolicy = NSErrorMergePolicy
-                guard !AppManager.shared.isActivelyManagingAnyApp else { return 0 }
+                guard !AppManager.shared.isActivelyManagingAnyApp else {
+                    debugLog("[InstalledProfileExpirySync] Skipped: app management became active")
+                    return 0
+                }
 
                 let records = Dictionary(grouping: profiles.map { record($0) }, by: { $0.bundleIdentifier })
                 let apps = try context.fetch(InstalledApp.activeAppsFetchRequest())
+                debugLog("[InstalledProfileExpirySync] Read \(profiles.count) profiles; checking \(apps.count) active apps")
                 let now = Date()
                 var updated = 0
                 for app in apps {
@@ -48,6 +52,7 @@ enum InstalledProfileExpirySync {
 
                 guard !AppManager.shared.isActivelyManagingAnyApp else {
                     context.rollback()
+                    debugLog("[InstalledProfileExpirySync] Skipped: app management became active; changes rolled back")
                     return 0
                 }
                 if context.hasChanges { try context.save() }
@@ -84,15 +89,28 @@ enum InstalledProfileExpirySync {
         udid: String,
         now: Date
     ) -> Bool {
-        guard case .valid = app.certificateStatus,
-              let serial = app.certificateSerialNumber else { return false }
+        func unchanged(_ reason: String) -> Bool {
+            debugLog("[InstalledProfileExpirySync] \(app.resignedBundleIdentifier): \(reason)")
+            return false
+        }
+
+        guard case .valid = app.certificateStatus else {
+            return unchanged("Skipped: signing certificate status is not valid")
+        }
+        // certificateSerialNumber records an optional override, not the actual signer.
+        guard let certificate = CertificateManager.shared.getSigningCertificate(for: app),
+              let signingData = certificate.data, !signingData.isEmpty else {
+            return unchanged("Skipped: actual signing certificate is unavailable")
+        }
 
         // SideStore itself has no resigned metadata cache; its embedded profiles
         // describe the identity of the executable, not the current system expiry.
         let ownBundle: ALTApplication?
         if app.bundleIdentifier == StoreApp.altstoreAppID {
             guard let bundle = ALTApplication(fileURL: Bundle.Info.activeBundleURL),
-                  bundle.bundleIdentifier == app.resignedBundleIdentifier else { return false }
+                  bundle.bundleIdentifier == app.resignedBundleIdentifier else {
+                return unchanged("Skipped: running SideStore bundle does not match the app record")
+            }
             ownBundle = bundle
         } else {
             ownBundle = nil
@@ -107,7 +125,9 @@ enum InstalledProfileExpirySync {
             return component.customProvisioningProfile
         }
 
-        guard let mainReference = reference(for: app) else { return false }
+        guard let mainReference = reference(for: app) else {
+            return unchanged("Skipped: reference profile is unavailable")
+        }
         let team = app.team?.identifier ?? mainReference.teamIdentifier
 
         func match(_ component: any InstalledAppProtocol, reference: ALTProvisioningProfile) -> InstalledProfileExpiryRecord? {
@@ -116,35 +136,46 @@ enum InstalledProfileExpirySync {
                 reference: record(reference),
                 bundleID: component.resignedBundleIdentifier,
                 teamID: team,
-                signingSerial: serial,
+                signingSerial: certificate.serialNumber,
+                signingData: signingData,
                 deviceID: udid,
                 now: now
             )
         }
 
-        guard let main = match(app, reference: mainReference) else { return false }
+        guard let main = match(app, reference: mainReference) else {
+            return unchanged("Skipped: no matching main profile among \(profiles[app.resignedBundleIdentifier]?.count ?? 0) candidates")
+        }
         var extensions = [(InstalledExtension, InstalledProfileExpiryRecord)]()
         for ext in app.appExtensions {
             let candidate: InstalledProfileExpiryRecord
             if app.useMainProfile {
                 candidate = main
             } else {
-                guard let original = reference(for: ext),
-                      let matched = match(ext, reference: original) else { return false }
+                guard let original = reference(for: ext) else {
+                    return unchanged("Skipped: reference profile unavailable for extension \(ext.resignedBundleIdentifier)")
+                }
+                guard let matched = match(ext, reference: original) else {
+                    return unchanged("Skipped: no matching profile for extension \(ext.resignedBundleIdentifier)")
+                }
                 candidate = matched
             }
             guard candidate.creationDate >= ext.refreshedDate,
-                  candidate.expirationDate >= ext.expirationDate else { return false }
+                  candidate.expirationDate >= ext.expirationDate else {
+                return unchanged("Skipped: dates would move backwards for extension \(ext.resignedBundleIdentifier)")
+            }
             extensions.append((ext, candidate))
         }
 
         // The displayed app expiry cannot exceed its least-lived component.
         let expiry = extensions.reduce(main.expirationDate) { min($0, $1.1.expirationDate) }
         let refreshed = extensions.reduce(main.creationDate) { min($0, $1.1.creationDate) }
-        guard expiry >= app.expirationDate, refreshed >= app.refreshedDate else { return false }
+        guard expiry >= app.expirationDate, refreshed >= app.refreshedDate else {
+            return unchanged("Skipped: app dates would move backwards")
+        }
         let changed = expiry != app.expirationDate || refreshed != app.refreshedDate ||
             extensions.contains { $0.0.expirationDate != $0.1.expirationDate || $0.0.refreshedDate != $0.1.creationDate }
-        guard changed else { return false }
+        guard changed else { return unchanged("Already up to date") }
 
         app.expirationDate = expiry
         app.refreshedDate = refreshed

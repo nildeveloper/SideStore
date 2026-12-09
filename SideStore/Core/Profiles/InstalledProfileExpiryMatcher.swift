@@ -33,6 +33,7 @@ enum InstalledProfileExpiryMatcher {
         bundleID: String,
         teamID: String,
         signingSerial: String,
+        signingData: Data,
         deviceID: String,
         now: Date
     ) -> InstalledProfileExpiryRecord? {
@@ -48,7 +49,9 @@ enum InstalledProfileExpiryMatcher {
         let signingKeys = Set(reference.certificates.filter {
             serial($0.serialNumber) == normalizedSerial && !$0.data.isEmpty
         }.map { $0.data })
-        guard signingKeys.count == 1, let signingCertificate = signingKeys.first else { return nil }
+        // Bind the profile to the cached signer (or SideStore's running binary).
+        guard signingKeys.count == 1, let signingCertificate = signingKeys.first,
+              signingCertificate == signingData else { return nil }
 
         let matching = candidates.filter { candidate in
             candidate.bundleIdentifier == bundleID &&
