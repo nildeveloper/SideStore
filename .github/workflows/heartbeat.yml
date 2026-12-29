@@ -45,6 +45,20 @@ jobs:
             tests/heartbeat/main.swift -o build/heartbeat/lease-tests
           build/heartbeat/lease-tests
 
+      - name: Apply and validate SideSign authentication patch
+        shell: bash
+        run: |
+          test "$(git -C Dependencies/SideSign rev-parse HEAD)" = "752d1ef602aa792a432ffa1e71646dc1ecf7363c"
+          patch="$GITHUB_WORKSPACE/patches/authentication.patch"
+          git -C Dependencies/SideSign apply --whitespace=error --check "$patch"
+          git -C Dependencies/SideSign apply --whitespace=error "$patch"
+          git -C Dependencies/SideSign diff --check
+          git -C Dependencies/SideSign apply --reverse --check "$patch"
+          mkdir -p build/heartbeat
+          swiftc -swift-version 6 Dependencies/SideSign/Sources/DeveloperPortal/GrandSlamRequestSupport.swift \
+            Dependencies/SideSign/Tests/AuthenticationPatch/main.swift -o build/heartbeat/authentication-tests
+          build/heartbeat/authentication-tests
+
       - name: Validate profile expiry reconciliation
         run: |
           swiftc -swift-version 5 SideStore/Core/Profiles/InstalledProfileExpiryMatcher.swift tests/profile-expiry/main.swift -o build/heartbeat/profile-expiry-tests
@@ -83,6 +97,8 @@ jobs:
             echo "source_sha=$GITHUB_SHA"
             echo "minimuxer_sha=$(git -C Dependencies/minimuxer rev-parse HEAD)"
             echo "patch_sha256=$(shasum -a 256 patches/heartbeat.patch | cut -d ' ' -f1)"
+            echo "sidesign_sha=$(git -C Dependencies/SideSign rev-parse HEAD)"
+            echo "authentication_patch_sha256=$(shasum -a 256 patches/authentication.patch | cut -d ' ' -f1)"
             echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             xcodebuild -version
           } > dist/build-info.txt

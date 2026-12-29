@@ -1,0 +1,218 @@
+diff --git a/Sources/DeveloperPortal/Authentication.swift b/Sources/DeveloperPortal/Authentication.swift
+index 0b8e0f2..6404750 100644
+--- a/Sources/DeveloperPortal/Authentication.swift
++++ b/Sources/DeveloperPortal/Authentication.swift
+@@ -325,11 +325,13 @@ public extension DeveloperPortal {
+             "Connection": "close"
+         ]
+         headers.forEach { request.setValue($1, forHTTPHeaderField: $0) }
+-
+-        if let allHeaders = request.allHTTPHeaderFields {
+-            verboseLog("[SideSign] sendAuthenticationRequest HTTP headers: \(prettyJSONString(from: sanitizeHeadersForLogging(allHeaders)))")
++        GrandSlamRequestSupport.applicationHeaders().forEach {
++            request.setValue($1, forHTTPHeaderField: $0)
+         }
+ 
++        // Log neither authentication headers nor raw authentication responses.
++        verboseLog("[SideSign] sendAuthenticationRequest started")
++
+         let (data, response): (Data, URLResponse)
+         do {
+             (data, response) = try await session.data(for: request)
+@@ -341,29 +343,45 @@ public extension DeveloperPortal {
+         let httpResponse = response as? HTTPURLResponse
+         let statusCode = httpResponse?.statusCode ?? 0
+ 
++        switch GrandSlamRequestSupport.transportFailure(statusCode: httpResponse?.statusCode) {
++        case .some(.invalidResponse):
++            throw ServerError.badServerResponse(reason: "Invalid authentication HTTP response", jsonPayload: "Redacted")
++        case .some(.rateLimited):
++            throw DeveloperPortalError.tooManyAttempts(cause: "Apple sign-in is rate limited (HTTP 429).")
++        case .some(.serverError(let code)):
++            throw ServerError.underlyingError(code: code, message: "Apple authentication service returned HTTP \(code).")
++        case .none:
++            break
++        }
++
+         guard !data.isEmpty else {
+             debugLog("[SideSign] Auth endpoint returned 0 bytes (HTTP \(statusCode))")
+             throw ServerError.badServerResponse(reason: "Auth endpoint returned empty response (0 bytes)", jsonPayload: "0 bytes")
+         }
+ 
+         guard let responseDictionary = parsePlistOrJSON(data) else {
+-            let rawStr = String(data: data, encoding: .utf8) ?? data.hexEncodedString()
+-            debugLog("[SideSign] Auth endpoint returned invalid response format: \(rawStr)")
+-            throw ServerError.invalidResponseFormat(rawPayload: rawStr)
++            debugLog("[SideSign] Auth endpoint returned invalid response format (HTTP \(statusCode), \(data.count) bytes)")
++            throw ServerError.invalidResponseFormat(rawPayload: "Redacted authentication response")
+         }
+ 
+         let dictionary = (responseDictionary["Response"] as? [String: any Sendable]) ?? responseDictionary
+         guard let status = dictionary["Status"] as? [String: any Sendable] else {
+-            let rawStr = prettyJSONString(from: responseDictionary)
+-            debugLog("[SideSign] Auth endpoint response missing 'Status': \(rawStr)")
+-            throw ServerError.missingKey(key: "Status", jsonPayload: rawStr)
++            debugLog("[SideSign] Auth endpoint response missing 'Status' (HTTP \(statusCode))")
++            throw ServerError.missingKey(key: "Status", jsonPayload: "Redacted authentication response")
+         }
+ 
+         let errorCode = status["ec"] as? Int ?? 0
+         if errorCode != 0 {
+             let errorDesc = status["em"] as? String
+-            debugLog("[SideSign] Auth endpoint returned error code \(errorCode): \(errorDesc ?? "No error message")")
++            debugLog("[SideSign] Auth endpoint returned error code \(errorCode) (HTTP \(statusCode))")
++            if let message = GrandSlamRequestSupport.signInRejectionMessage(errorCode: errorCode) {
++                throw ServerError.underlyingError(code: errorCode, message: message)
++            }
+             switch errorCode {
++            case GrandSlamAuthErrorCodes.tooManyAttempts,
++                 GrandSlamAuthErrorCodes.tooManyCodesRequested,
++                 GrandSlamAuthErrorCodes.rateLimited:
++                throw DeveloperPortalError.tooManyAttempts(cause: "Apple sign-in is rate limited (\(errorCode)).")
+             case GrandSlamAuthErrorCodes.incorrectCredentials:
+                 throw DeveloperPortalError.incorrectCredentials(cause: errorDesc)
+             case GrandSlamAuthErrorCodes.appSpecificPasswordRequired,
+@@ -376,6 +394,9 @@ public extension DeveloperPortal {
+             }
+         }
+ 
++        guard GrandSlamRequestSupport.isSuccessfulHTTPStatus(statusCode) else {
++            throw ServerError.badServerResponse(reason: "Authentication returned HTTP \(statusCode)", jsonPayload: "Redacted authentication response")
++        }
+         return dictionary
+     }
+ 
+diff --git a/Sources/DeveloperPortal/GrandSlamRequestSupport.swift b/Sources/DeveloperPortal/GrandSlamRequestSupport.swift
+new file mode 100644
+index 0000000..a5fadc0
+--- /dev/null
++++ b/Sources/DeveloperPortal/GrandSlamRequestSupport.swift
+@@ -0,0 +1,74 @@
++// Small, testable helpers for GrandSlam request metadata and transport handling.
++// This reports the running application's actual bundle information only.
++// No configurable identity, fabricated fallback, or retry behavior is added.
++import Foundation
++
++enum GrandSlamRequestSupport {
++    enum TransportFailure: Equatable {
++        case invalidResponse
++        case rateLimited
++        case serverError(Int)
++    }
++
++    static func applicationHeaders(for bundle: Bundle = .main) -> [String: String] {
++        let info = bundle.infoDictionary
++        return applicationHeaders(
++            bundleIdentifier: bundle.bundleIdentifier,
++            bundleName: info?["CFBundleName"] as? String,
++            displayName: info?["CFBundleDisplayName"] as? String
++        )
++    }
++
++    // Kept separate so the metadata policy can be tested without network access.
++    static func applicationHeaders(
++        bundleIdentifier: String?,
++        bundleName: String?,
++        displayName: String?
++    ) -> [String: String] {
++        var headers: [String: String] = [:]
++        if let identifier = safeHeaderValue(bundleIdentifier) {
++            headers["X-Apple-I-Client-Bundle-Id"] = identifier
++        }
++        if let name = safeHeaderValue(bundleName) ?? safeHeaderValue(displayName) {
++            headers["X-Apple-Client-App-Name"] = name
++        }
++        return headers
++    }
++
++    private static func safeHeaderValue(_ value: String?) -> String? {
++        guard let value, value.utf8.count <= 255,
++              value.utf8.allSatisfy({ (32...126).contains($0) }) else {
++            return nil
++        }
++        let trimmed = value.trimmingCharacters(in: .whitespaces)
++        return trimmed.isEmpty ? nil : trimmed
++    }
++
++    static func transportFailure(statusCode: Int?) -> TransportFailure? {
++        guard let statusCode, (100...599).contains(statusCode) else {
++            return .invalidResponse
++        }
++        if statusCode == 429 {
++            return .rateLimited
++        }
++        if (500...599).contains(statusCode) {
++            return .serverError(statusCode)
++        }
++        return nil
++    }
++
++    static func isSuccessfulHTTPStatus(_ statusCode: Int) -> Bool {
++        (200...299).contains(statusCode)
++    }
++
++    static func signInRejectionMessage(errorCode: Int) -> String? {
++        switch errorCode {
++        case -29004:
++            return "Apple rejected the authentication environment (-29004). Sign-in was not completed."
++        case -20970:
++            return "Apple rejected sign-in (-20970). This error does not establish that the password is incorrect."
++        default:
++            return nil
++        }
++    }
++}
+diff --git a/Tests/AuthenticationPatch/main.swift b/Tests/AuthenticationPatch/main.swift
+new file mode 100644
+index 0000000..b6c0511
+--- /dev/null
++++ b/Tests/AuthenticationPatch/main.swift
+@@ -0,0 +1,48 @@
++import Foundation
++
++// Pure offline regression tests; these never construct or send a network request.
++let metadata = GrandSlamRequestSupport.applicationHeaders(
++    bundleIdentifier: "org.example.AuthPatchTests",
++    bundleName: "AuthPatchTests",
++    displayName: "Display Name"
++)
++precondition(metadata["X-Apple-I-Client-Bundle-Id"] == "org.example.AuthPatchTests")
++precondition(metadata["X-Apple-Client-App-Name"] == "AuthPatchTests")
++precondition(metadata.count == 2)
++
++let displayOnly = GrandSlamRequestSupport.applicationHeaders(
++    bundleIdentifier: nil,
++    bundleName: nil,
++    displayName: "Display Name"
++)
++precondition(displayOnly == ["X-Apple-Client-App-Name": "Display Name"])
++precondition(GrandSlamRequestSupport.applicationHeaders(
++    bundleIdentifier: nil, bundleName: nil, displayName: nil
++).isEmpty)
++precondition(GrandSlamRequestSupport.applicationHeaders(
++    bundleIdentifier: "org.example.bad\r\nSpoof: bad",
++    bundleName: "   ",
++    displayName: "测试"
++).isEmpty)
++precondition(GrandSlamRequestSupport.applicationHeaders(
++    bundleIdentifier: String(repeating: "a", count: 256),
++    bundleName: "",
++    displayName: nil
++).isEmpty)
++
++precondition(GrandSlamRequestSupport.transportFailure(statusCode: nil) == .invalidResponse)
++precondition(GrandSlamRequestSupport.transportFailure(statusCode: 0) == .invalidResponse)
++precondition(GrandSlamRequestSupport.transportFailure(statusCode: 429) == .rateLimited)
++precondition(GrandSlamRequestSupport.transportFailure(statusCode: 503) == .serverError(503))
++precondition(GrandSlamRequestSupport.transportFailure(statusCode: 500) == .serverError(500))
++precondition(GrandSlamRequestSupport.transportFailure(statusCode: 200) == nil)
++precondition(GrandSlamRequestSupport.transportFailure(statusCode: 401) == nil)
++precondition(GrandSlamRequestSupport.isSuccessfulHTTPStatus(200))
++precondition(GrandSlamRequestSupport.isSuccessfulHTTPStatus(299))
++precondition(!GrandSlamRequestSupport.isSuccessfulHTTPStatus(302))
++precondition(!GrandSlamRequestSupport.isSuccessfulHTTPStatus(401))
++precondition(!GrandSlamRequestSupport.isSuccessfulHTTPStatus(503))
++precondition(GrandSlamRequestSupport.signInRejectionMessage(errorCode: -29004)?.contains("-29004") == true)
++precondition(GrandSlamRequestSupport.signInRejectionMessage(errorCode: -20970)?.contains("-20970") == true)
++precondition(GrandSlamRequestSupport.signInRejectionMessage(errorCode: -22406) == nil)
++print("GrandSlam request support: offline checks passed")
