@@ -7,7 +7,7 @@ on:
 
 concurrency:
   group: heartbeat-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -15,10 +15,10 @@ permissions:
 jobs:
   build:
     if: github.repository == 'nildeveloper/SideStore' && github.ref == 'refs/heads/heartbeat'
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 90
     env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
         with:
